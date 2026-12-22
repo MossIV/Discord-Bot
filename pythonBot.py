@@ -160,7 +160,6 @@ async def _run_yt_dlp_info(url: str):
             'format': 'bestaudio/best',
             'noplaylist': True,
             'skip_download': True,  # Don't need the URL yet
-            'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -181,19 +180,11 @@ async def _get_fresh_stream_url(video_id_or_url: str):
     """Extract fresh streaming URL right before playback"""
     def extract():
         ydl_opts = {
-            'format': 'bestaudio[ext=m4a]/bestaudio[ext=opus]/bestaudio/best',
+            'format': 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best',
             'noplaylist': True,
             'quiet': True,
-            'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['ios', 'android', 'web'],
-                    'skip': ['hls']
-                }
-            }
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            # If it's just an ID, construct the URL
             url_to_extract = video_id_or_url
             
             # If it's just an ID, construct the URL
@@ -203,7 +194,16 @@ async def _get_fresh_stream_url(video_id_or_url: str):
             info = ydl.extract_info(url_to_extract, download=False)
             if '_type' in info and info['_type'] == 'playlist':
                 info = info['entries'][0]
-            return info['url']
+
+            stream_url = info.get('url')
+            if not stream_url and info.get('requested_formats'):
+                for fmt in info['requested_formats']:
+                    if fmt.get('acodec') != 'none' and fmt.get('url'):
+                        stream_url = fmt['url']
+                        break
+            if not stream_url:
+                raise ValueError('No playable stream URL found')
+            return stream_url
     
     return await asyncio.to_thread(extract)
 
@@ -239,7 +239,7 @@ async def start_player_task_if_needed(guild: discord.Guild, voice_client: discor
 
                     # Extract fresh streaming URL right before playing
                     try:
-                        stream_url = await _get_fresh_stream_url(item.get('id') or item.get('webpage_url'))
+                        stream_url = await _get_fresh_stream_url(item.get('webpage_url') or item.get('id'))
                     except Exception as e:
                         logging.exception('Failed to get streaming URL')
                         await text_channel.send(f"Failed to play: {item.get('title', 'Unknown')} - Could not retrieve stream")
