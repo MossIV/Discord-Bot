@@ -23,6 +23,8 @@ PREFETCH_TTL_SECONDS = 1800
 HISTORY_MAX_ITEMS = 10
 QUEUE_PAGE_SIZE = 10
 MAX_SPOTIFY_TRACKS = 50
+LOUDNORM_FILTER = 'loudnorm=I=-16:TP=-1.5:LRA=11'
+DEFAULT_VOLUME = 1.0
 SPOTIFY_URL_RE = re.compile(
     r'https?://open\.spotify\.com/(?:intl-[a-z-]+/)?(track|playlist|album)/([A-Za-z0-9]+)'
 )
@@ -92,6 +94,7 @@ guild_now_playing_msgs: dict[int, discord.Message] = {}
 guild_current_track: dict[int, dict] = {}
 guild_history: dict[int, deque[dict]] = {}
 guild_skip_history_once: set[int] = set()
+guild_volumes: dict[int, float] = {}
 
 
 def _format_duration(seconds: int | float | None) -> str:
@@ -446,7 +449,15 @@ async def startup(vc: discord.VoiceClient):
     ]
     weights = [33, 33, 33, 1]
     choice = random.choices(startupVoices, weights=weights, k=1)[0]
-    vc.play(discord.FFmpegPCMAudio(choice))
+    pcm_source = discord.FFmpegPCMAudio(
+        choice,
+        options=f'-vn -af {LOUDNORM_FILTER}',
+    )
+    source = discord.PCMVolumeTransformer(
+        pcm_source,
+        volume=guild_volumes.get(vc.guild.id, DEFAULT_VOLUME),
+    )
+    vc.play(source)
 
     while vc.is_playing():
         await asyncio.sleep(0.5)
@@ -513,11 +524,14 @@ async def start_player_task_if_needed(
                             )
                             continue
 
-                    source = discord.FFmpegOpusAudio(
+                    pcm_source = discord.FFmpegPCMAudio(
                         stream_url,
-                        bitrate=128,
                         before_options='-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
-                        options='-vn',
+                        options=f'-vn -af {LOUDNORM_FILTER}',
+                    )
+                    source = discord.PCMVolumeTransformer(
+                        pcm_source,
+                        volume=guild_volumes.get(guild.id, DEFAULT_VOLUME),
                     )
 
                     await _delete_now_playing_msg(guild.id)
@@ -836,6 +850,29 @@ async def resume(interaction: discord.Interaction):
     guild_auto_paused.pop(interaction.guild.id, None)
     voice_client.resume()
     await interaction.response.send_message(f"Audio resumed, {interaction.user.name} Onii Sama.")
+
+
+@discord.app_commands.guild_only()
+@tree.command(name="volume", description="Gets or sets the server playback volume (0-150%)")
+async def volume(
+    interaction: discord.Interaction,
+    level: discord.app_commands.Range[int, 0, 150] | None = None,
+):
+    if level is None:
+        current_pct = round(guild_volumes.get(interaction.guild.id, DEFAULT_VOLUME) * 100)
+        await interaction.response.send_message(
+            f"Current server volume: **{current_pct}%**",
+            ephemeral=True,
+        )
+        return
+
+    vol = level / 100.0
+    guild_volumes[interaction.guild.id] = vol
+    vc = interaction.guild.voice_client
+    if vc is not None and isinstance(vc.source, discord.PCMVolumeTransformer):
+        vc.source.volume = vol
+
+    await interaction.response.send_message(f"Server volume set to **{level}%**.")
 
 
 @discord.app_commands.guild_only()

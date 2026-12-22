@@ -9,6 +9,7 @@ A Discord music and utility bot built with `discord.py` and `yt-dlp`.
 - `/playnext <search_or_url>` — Inserts track(s) at the front of the queue to play right after the current song.
 - `/queue` — Displays the currently playing track and queued tracks in a paginated embed (`◀ Prev` / `Next ▶` buttons for long queues).
 - `/pause` / `/resume` — Pauses or resumes the current audio track.
+- `/volume [level]` — Gets or sets the server playback volume (`0`–`150%`, default `100%`).
 - `/skip` — Skips the current track (including when paused).
 - `/back` — Plays the previous track from the last 10 played tracks (re-queuing the interrupted track right after it).
 - `/replay` — Replays the currently playing or last played track.
@@ -18,6 +19,7 @@ A Discord music and utility bot built with `discord.py` and `yt-dlp`.
 - `/leave` — Disconnects from the voice channel and clears the guild queue and playback state.
 
 ### Quality-of-Life Behavior
+- **Playback Volume Normalization** — Applies real-time FFmpeg EBU R128 loudness normalization (`loudnorm=I=-16:TP=-1.5:LRA=11`) to both music streams and joining voicelines so tracks play at a consistent level.
 - **Spotify Link Support** — Automatically resolves Spotify track, playlist, and album URLs (up to 50 tracks per playlist/album) into YouTube audio searches.
 - **Stream Pre-fetching** — Pre-fetches the next queued track's stream URL in the background while the current track plays to eliminate delays between songs.
 - **Auto-pause & Auto-resume** — Automatically pauses playback when everyone leaves the voice channel, resumes if someone rejoins within 5 minutes, and disconnects after 5 minutes empty.
