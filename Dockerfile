@@ -39,11 +39,7 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
     chmod +x /usr/local/bin/deno && \
     rm /tmp/deno.zip
 
-# [CHANGE 3] Upgrade pip first (logical order), with cache mount
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --upgrade pip
-
-# [CHANGE 4] All pip installs now share the same cache mount
+# [CHANGE 3] Install Python dependencies using pip cache mount
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=bind,source=requirements.txt,target=requirements.txt \
     python -m pip install -r requirements.txt
@@ -51,7 +47,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 USER appuser
 
 COPY . .
-COPY ["./joining voicelines", "/joining voicelines"]
 
 EXPOSE 8000
 
