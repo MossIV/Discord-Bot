@@ -183,6 +183,16 @@ async def get_yeah_nah():
     return await asyncio.to_thread(_fetch)
 
 
+async def _safe_send(channel: discord.abc.Messageable | None, content: str) -> discord.Message | None:
+    if channel is None:
+        return None
+    try:
+        return await channel.send(content)
+    except discord.HTTPException:
+        logging.warning('Failed to send message to channel %s', getattr(channel, 'id', channel), exc_info=True)
+        return None
+
+
 async def _delete_now_playing_msg(guild_id: int) -> None:
     msg = guild_now_playing_msgs.pop(guild_id, None)
     if msg is not None:
@@ -519,8 +529,9 @@ async def start_player_task_if_needed(
                         except Exception:
                             logging.exception('Failed to get streaming URL')
                             active_channel = guild_text_channels.get(guild.id) or text_channel
-                            await active_channel.send(
-                                f"Failed to play: {item.get('title', 'Unknown')} - Could not retrieve stream"
+                            await _safe_send(
+                                active_channel,
+                                f"Failed to play: {item.get('title', 'Unknown')} - Could not retrieve stream",
                             )
                             continue
 
@@ -541,8 +552,12 @@ async def start_player_task_if_needed(
                     active_channel = guild_text_channels.get(guild.id) or text_channel
                     dur = item.get('duration') or 0
                     dur_label = f" (`{_format_duration(dur)}`)" if dur else ""
-                    np_msg = await active_channel.send(f"Now Playing: **{item.get('title', 'Unknown')}**{dur_label}")
-                    guild_now_playing_msgs[guild.id] = np_msg
+                    np_msg = await _safe_send(
+                        active_channel,
+                        f"Now Playing: **{item.get('title', 'Unknown')}**{dur_label}",
+                    )
+                    if np_msg is not None:
+                        guild_now_playing_msgs[guild.id] = np_msg
 
                     vc.play(source)
                     prefetch_task = asyncio.create_task(_prefetch_next())
@@ -560,7 +575,7 @@ async def start_player_task_if_needed(
                 except Exception:
                     logging.exception('Error during playback')
                     active_channel = guild_text_channels.get(guild.id) or text_channel
-                    await active_channel.send(f"Failed to play: {item.get('title', 'Unknown')}")
+                    await _safe_send(active_channel, f"Failed to play: {item.get('title', 'Unknown')}")
                 finally:
                     if prefetch_task is not None and not prefetch_task.done():
                         prefetch_task.cancel()
