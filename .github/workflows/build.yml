@@ -8,12 +8,91 @@ on:
       - '**.md'
       - '.gitignore'
   workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+
+permissions:
+  contents: read
 
 jobs:
+  check-yt-dlp:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      build_ref: ${{ steps.check.outputs.build_ref }}
+    steps:
+      - name: Checkout main for scheduled check
+        if: github.event_name == 'schedule'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Check PyPI for newer yt-dlp release
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "build_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          updated=$(python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import urllib.request
+
+          with urllib.request.urlopen("https://pypi.org/pypi/yt-dlp/json", timeout=15) as resp:
+              latest = json.load(resp)["info"]["version"]
+
+          req_path = pathlib.Path("requirements.txt")
+          text = req_path.read_text(encoding="utf-8")
+          match = re.search(r"^(yt-dlp\[default\]==)([^\s#]+)", text, flags=re.MULTILINE)
+          if not match:
+              raise SystemExit("Could not find pinned yt-dlp[default]==<version> in requirements.txt")
+
+          current = match.group(2)
+          if current == latest:
+              print("UNCHANGED")
+          else:
+              new_text = re.sub(
+                  r"^(yt-dlp\[default\]==)([^\s#]+)",
+                  rf"\g<1>{latest}",
+                  text,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+              req_path.write_text(new_text, encoding="utf-8")
+              print(f"UPDATED:{current}->{latest}")
+          PY
+          )
+
+          if [ "$updated" = "UNCHANGED" ]; then
+            echo "yt-dlp is already up to date; skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Detected yt-dlp update ($updated); committing and triggering build."
+          latest_ver="${updated##*->}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add requirements.txt
+          git commit -m "chore: bump yt-dlp to ${latest_ver}"
+          git push origin HEAD:main
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "build_ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   lint-test:
+    needs: check-yt-dlp
+    if: needs.check-yt-dlp.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-yt-dlp.outputs.build_ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -27,7 +106,8 @@ jobs:
           python -m py_compile pythonBot.py
 
   build:
-    needs: lint-test
+    needs: [check-yt-dlp, lint-test]
+    if: needs.check-yt-dlp.outputs.should_build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -39,6 +119,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-yt-dlp.outputs.build_ref }}
 
       - name: Prepare platform slug
         id: meta
