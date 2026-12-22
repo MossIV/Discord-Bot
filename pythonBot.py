@@ -4,7 +4,6 @@ import discord
 import os
 from dotenv import load_dotenv
 import requests
-import json
 import yt_dlp
 import re
 
@@ -20,29 +19,69 @@ guild_inactivity_tasks = {}
 guild_text_channels = {}
 player_tasks = {}
 
-def get_meme():
-    response = requests.get('https://meme-api.com/gimme')
-    json_data = json.loads(response.text)
-    print(json_data)
-    return json_data['url']
+async def get_meme():
+    """Fetch a random meme URL without blocking the event loop."""
+    def _fetch():
+        response = requests.get('https://meme-api.com/gimme', timeout=10)
+        response.raise_for_status()
+        json_data = response.json()
+        url = json_data.get('url') if isinstance(json_data, dict) else None
+        if not url:
+            raise ValueError('Meme API response missing url')
+        return url
 
-def get_dad():
-    URL = "https://icanhazdadjoke.com/"
-    headers = {
-        "Accept": "application/json",  # get JSON instead of HTML
-        "User-Agent": "Discord Python Bot"  # identify your app
-    }
+    return await asyncio.to_thread(_fetch)
 
-    response = requests.get(URL, headers=headers)
-    json_data = response.json()
-    return json_data['joke']
-    
-def get_yeah_nah():
-    URL="https://yesno.wtf/api"
-    response = requests.get(URL)
-    json_data = response.json()
-    response_json = [json_data['answer'],json_data['image']]
-    return response_json
+async def get_dad():
+    """Fetch a random dad joke without blocking the event loop."""
+    def _fetch():
+        url = "https://icanhazdadjoke.com/"
+        headers = {
+            "Accept": "application/json",  # get JSON instead of HTML
+            "User-Agent": "Discord Python Bot"  # identify your app
+        }
+        response = requests.get(url, headers=headers, timeout=10)
+        response.raise_for_status()
+        json_data = response.json()
+        joke = json_data.get('joke') if isinstance(json_data, dict) else None
+        if not joke:
+            raise ValueError('Dad joke API response missing joke')
+        return joke
+
+    return await asyncio.to_thread(_fetch)
+
+async def get_yeah_nah():
+    """Fetch a random yes/no answer and GIF URL without blocking the event loop."""
+    def _fetch():
+        url = "https://yesno.wtf/api"
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+        json_data = response.json()
+        if not isinstance(json_data, dict) or 'answer' not in json_data or 'image' not in json_data:
+            raise ValueError('Yes/No API response missing answer or image')
+        return [json_data['answer'], json_data['image']]
+
+    return await asyncio.to_thread(_fetch)
+
+def _cleanup_guild_playback(guild_id: int) -> None:
+    """Cancel guild player/inactivity tasks and clear queued playback state."""
+    task = player_tasks.pop(guild_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+    q = guild_queues.pop(guild_id, None)
+    if q is not None:
+        q._queue.clear()
+
+    guild_text_channels.pop(guild_id, None)
+
+    inactivity_task = guild_inactivity_tasks.pop(guild_id, None)
+    if (
+        inactivity_task is not None
+        and not inactivity_task.done()
+        and inactivity_task is not asyncio.current_task()
+    ):
+        inactivity_task.cancel()
    
 async def _ensure_guild_queue(guild_id: int):
     if guild_id not in guild_queues:
@@ -102,17 +141,14 @@ async def check_inactivity_and_schedule(guild: discord.Guild, text_channel: disc
                     await channel_to_use.send("I've been alone for 5 minutes... I guess nobody wants to listen to me anymore. I'm leaving now, baka!")
                 
                 await current_vc.disconnect()
-                
-                # Clean up stored text channel when disconnecting
-                if guild_id in guild_text_channels:
-                    del guild_text_channels[guild_id]
+                _cleanup_guild_playback(guild_id)
         except asyncio.CancelledError:
             pass  # Timer was cancelled, normal behavior
         except Exception:
             logging.exception('Error in inactivity disconnect')
         finally:
-            # Clean up task reference
-            if guild_id in guild_inactivity_tasks:
+            # Clean up task reference if still pointing to this task
+            if guild_inactivity_tasks.get(guild_id) is asyncio.current_task():
                 del guild_inactivity_tasks[guild_id]
     
     guild_inactivity_tasks[guild_id] = asyncio.create_task(disconnect_after_timeout())
@@ -124,7 +160,6 @@ async def _run_yt_dlp_info(url: str):
             'format': 'bestaudio/best',
             'noplaylist': True,
             'skip_download': True,  # Don't need the URL yet
-            'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -145,19 +180,11 @@ async def _get_fresh_stream_url(video_id_or_url: str):
     """Extract fresh streaming URL right before playback"""
     def extract():
         ydl_opts = {
-            'format': 'bestaudio[ext=m4a]/bestaudio[ext=opus]/bestaudio/best',
+            'format': 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best',
             'noplaylist': True,
             'quiet': True,
-            'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['ios', 'android', 'web'],
-                    'skip': ['hls']
-                }
-            }
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            # If it's just an ID, construct the URL
             url_to_extract = video_id_or_url
             
             # If it's just an ID, construct the URL
@@ -167,7 +194,16 @@ async def _get_fresh_stream_url(video_id_or_url: str):
             info = ydl.extract_info(url_to_extract, download=False)
             if '_type' in info and info['_type'] == 'playlist':
                 info = info['entries'][0]
-            return info['url']
+
+            stream_url = info.get('url')
+            if not stream_url and info.get('requested_formats'):
+                for fmt in info['requested_formats']:
+                    if fmt.get('acodec') != 'none' and fmt.get('url'):
+                        stream_url = fmt['url']
+                        break
+            if not stream_url:
+                raise ValueError('No playable stream URL found')
+            return stream_url
     
     return await asyncio.to_thread(extract)
 
@@ -188,40 +224,44 @@ async def start_player_task_if_needed(guild: discord.Guild, voice_client: discor
 
     async def player_loop():
         q = await _ensure_guild_queue(guild.id)
-        while True:
-            try:
-                item = await q.get()
-            except asyncio.CancelledError:
-                break
-
-            try:
-                vc = guild.voice_client
-                if vc is None:
-                    logging.warning(f"No voice client for guild {guild.id}, skipping playback")
-                    continue
-
-                # Extract fresh streaming URL right before playing
+        try:
+            while True:
                 try:
-                    stream_url = await _get_fresh_stream_url(item.get('id') or item.get('webpage_url'))
+                    item = await q.get()
+                except asyncio.CancelledError:
+                    break
+
+                try:
+                    vc = guild.voice_client
+                    if vc is None:
+                        logging.warning(f"No voice client for guild {guild.id}, skipping playback")
+                        continue
+
+                    # Extract fresh streaming URL right before playing
+                    try:
+                        stream_url = await _get_fresh_stream_url(item.get('webpage_url') or item.get('id'))
+                    except Exception as e:
+                        logging.exception('Failed to get streaming URL')
+                        await text_channel.send(f"Failed to play: {item.get('title', 'Unknown')} - Could not retrieve stream")
+                        continue
+
+                    source = discord.FFmpegOpusAudio(stream_url, bitrate=128, before_options='-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5', options='-vn')
+                    
+                    await text_channel.send(f"Now Playing: {item['title']}")
+                    vc.play(source)
+
+                    # Wait for playback to finish without blocking the loop
+                    while vc.is_playing() or vc.is_paused():
+                        await asyncio.sleep(1)
+
                 except Exception as e:
-                    logging.exception('Failed to get streaming URL')
-                    await text_channel.send(f"Failed to play: {item.get('title', 'Unknown')} - Could not retrieve stream")
-                    continue
-
-                source = discord.FFmpegOpusAudio(stream_url, bitrate=128, before_options='-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5', options='-vn')
-                
-                await text_channel.send(f"Now Playing: {item['title']}")
-                vc.play(source)
-
-                # Wait for playback to finish without blocking the loop
-                while vc.is_playing() or vc.is_paused():
-                    await asyncio.sleep(1)
-
-            except Exception as e:
-                logging.exception('Error during playback')
-                await text_channel.send(f"Failed to play: {item.get('title', 'Unknown')}")
-            finally:
-                q.task_done()
+                    logging.exception('Error during playback')
+                    await text_channel.send(f"Failed to play: {item.get('title', 'Unknown')}")
+                finally:
+                    q.task_done()
+        finally:
+            if player_tasks.get(guild.id) is asyncio.current_task():
+                del player_tasks[guild.id]
 
     player_tasks[guild.id] = asyncio.create_task(player_loop())
     
@@ -268,7 +308,14 @@ tree = discord.app_commands.CommandTree(client)
 
 @tree.command(name="meme", description="Sends a random meme")
 async def meme(interaction: discord.Interaction):
-    await interaction.response.send_message(get_meme())
+    await interaction.response.defer()
+    try:
+        meme_url = await get_meme()
+    except Exception:
+        logging.exception('Failed to fetch meme')
+        await interaction.followup.send("Sorry, I couldn't fetch a meme right now.")
+        return
+    await interaction.followup.send(meme_url)
 
 @tree.command(name="ping", description="Replies with pong!")
 async def ping(interaction: discord.Interaction):
@@ -276,19 +323,33 @@ async def ping(interaction: discord.Interaction):
     
 @tree.command(name="dadjoke", description="Sends a random dad joke")
 async def dadjoke(interaction: discord.Interaction):
-    await interaction.response.send_message(get_dad())
+    await interaction.response.defer()
+    try:
+        joke = await get_dad()
+    except Exception:
+        logging.exception('Failed to fetch dad joke')
+        await interaction.followup.send("Sorry, I couldn't fetch a dad joke right now.")
+        return
+    await interaction.followup.send(joke)
     
 @tree.command(name="yayornay", description="Sends a random yes or no with gif")
 async def yayornay(interaction: discord.Interaction):
-    answerArray = get_yeah_nah()
-    await interaction.response.send_message(answerArray[0])
-    await interaction.followup.send(answerArray[1])
+    await interaction.response.defer()
+    try:
+        answer_array = await get_yeah_nah()
+    except Exception:
+        logging.exception('Failed to fetch yes/no response')
+        await interaction.followup.send("Sorry, I couldn't fetch an answer right now.")
+        return
+    await interaction.followup.send(answer_array[0])
+    await interaction.followup.send(answer_array[1])
 
 @tree.command(name="leave", description="Disconnects the bot from the voice channel")
 async def leave(interaction: discord.Interaction):
     voice_client = interaction.guild.voice_client
     if voice_client is not None:
         await voice_client.disconnect()
+        _cleanup_guild_playback(interaction.guild.id)
         if interaction.user.name == "mossv":
             await interaction.response.send_message("I have retreated from the discussion chambers, My Creator")
         else:
@@ -299,7 +360,7 @@ async def leave(interaction: discord.Interaction):
 @tree.command(name="skip", description="Skips the current audio track")
 async def skip(interaction: discord.Interaction):
     voice_client = interaction.guild.voice_client
-    if voice_client is None or not voice_client.is_playing():
+    if voice_client is None or not (voice_client.is_playing() or voice_client.is_paused()):
         await interaction.response.send_message("No audio is currently playing.")
         return
 
@@ -310,26 +371,12 @@ async def skip(interaction: discord.Interaction):
 @tree.command(name="queue", description="Shows the current audio queue")
 async def show_queue(interaction: discord.Interaction):
     q = await _ensure_guild_queue(interaction.guild.id)
-    if q.empty():
+    items = list(q._queue)
+    if not items:
         await interaction.response.send_message("The audio queue is currently empty.")
         return
 
-    queue_list = []
-    temp_queue = asyncio.Queue()
-    total_duration = 0
-    
-    while not q.empty():
-        item = await q.get()
-        total_duration += item.get('duration', 0)
-        queue_list.append(item.get('title', 'Unknown Title'))
-        await temp_queue.put(item)
-        q.task_done()
-        
-    # Restore the original queue
-    while not temp_queue.empty():
-        item = await temp_queue.get()
-        await q.put(item)
-        temp_queue.task_done()
+    total_duration = sum((item.get('duration') or 0) for item in items)
 
     if total_duration >= 3600:
         hours = total_duration // 3600
@@ -342,8 +389,32 @@ async def show_queue(interaction: discord.Interaction):
         duration_str = f"{minutes}m {seconds}s in queue"
     else:
         duration_str = f"{total_duration}s in queue"
-    
-    queue_message = "Current Audio Queue waiting:\n" + "\n".join(f"{idx + 1}. {title}" for idx, title in enumerate(queue_list)) + f"\nTotal Duration: {duration_str}"
+
+    header = "Current Audio Queue waiting:\n"
+    footer = f"\nTotal Duration: {duration_str}"
+    lines = []
+    current_length = len(header) + len(footer)
+    total_items = len(items)
+
+    for idx, item in enumerate(items, start=1):
+        title = item.get('title') or 'Unknown Title'
+        line = f"{idx}. {title}"
+        remaining = total_items - idx
+        suffix = f"\n...and {remaining} more track(s)" if remaining > 0 else ""
+        added_length = (1 if lines else 0) + len(line)
+        if current_length + added_length + len(suffix) > 2000:
+            if not lines:
+                max_title_len = max(0, 2000 - len(header) - len(footer) - len(suffix) - len(f"{idx}. ") - 3)
+                lines.append(f"{idx}. {title[:max_title_len]}...")
+                if total_items > 1:
+                    lines.append(f"...and {total_items - 1} more track(s)")
+            else:
+                lines.append(f"...and {total_items - len(lines)} more track(s)")
+            break
+        lines.append(line)
+        current_length += added_length
+
+    queue_message = header + "\n".join(lines) + footer
     await interaction.response.send_message(queue_message)
 
 @tree.command(name="pause", description="Pauses the current audio track")
