@@ -4,4 +4,4 @@ requests
 yt-dlp[default]==2026.12.12
 PyNaCl
 ffmpeg-python
-davey
+davey>=0.1.6,<0.2
