@@ -1,9 +1,12 @@
 ### Building and running your application
 
+Before starting the bot, create a `.env` file in the project root containing your Discord bot token (required by `compose.yaml`):
+```env
+DISCORD_TOKEN=your_bot_token_here
+```
+
 When you're ready, start your application by running:
 `docker compose up --build`.
-
-Your application will be available at http://localhost:8000.
 
 ### Deploying your application to the cloud
 

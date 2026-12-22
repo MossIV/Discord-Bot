@@ -1,7 +1,7 @@
 discord.py
 python-dotenv
 requests
---pre "yt-dlp[default]"
+yt-dlp[default]==2026.12.12
 PyNaCl
 ffmpeg-python
 davey

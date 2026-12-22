@@ -12,9 +12,7 @@ ARG UID=10001
 RUN adduser \
     --disabled-password \
     --gecos "" \
-    --home "/nonexistent" \
     --shell "/sbin/nologin" \
-    --no-create-home \
     --uid "${UID}" \
     appuser
 
@@ -26,9 +24,17 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 
 # [CHANGE 2] Architecture-aware Deno install — avoids slow/unreliable shell script under emulation
 ARG TARGETARCH
-RUN DENO_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "x86_64") && \
-    curl -fsSL "https://github.com/denoland/deno/releases/latest/download/deno-${DENO_ARCH}-unknown-linux-gnu.zip" \
+ARG DENO_VERSION=v2.9.9
+RUN if [ "$TARGETARCH" = "arm64" ]; then \
+        DENO_ARCH="aarch64"; \
+        DENO_SHA256="038787cef2029b4c8260abfea17bbfd7b7af2d62e023d4d629d0006848c36df1"; \
+    else \
+        DENO_ARCH="x86_64"; \
+        DENO_SHA256="96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909"; \
+    fi && \
+    curl -fsSL "https://github.com/denoland/deno/releases/download/${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip" \
          -o /tmp/deno.zip && \
+    echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - && \
     unzip /tmp/deno.zip -d /usr/local/bin && \
     chmod +x /usr/local/bin/deno && \
     rm /tmp/deno.zip
@@ -41,9 +47,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=bind,source=requirements.txt,target=requirements.txt \
     python -m pip install -r requirements.txt
-
-RUN --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install -U "yt-dlp[default]"
 
 USER appuser
 
