@@ -1,7 +1,7 @@
 import asyncio
+import random
 from collections import deque
 from enum import Enum
-import random
 
 
 class LoopMode(str, Enum):

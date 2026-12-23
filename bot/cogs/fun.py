@@ -2,13 +2,14 @@ import asyncio
 import importlib.metadata
 import logging
 import math
-from pathlib import Path
 import time
+from pathlib import Path
+
 import discord
-from discord import app_commands
-from discord.ext import commands
 import requests
 import yt_dlp
+from discord import app_commands
+from discord.ext import commands
 
 from bot import BOT_START_TIME
 from bot.queue import format_uptime
