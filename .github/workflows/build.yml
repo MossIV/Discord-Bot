@@ -103,7 +103,7 @@ jobs:
       - name: Install dependencies, lint, and test
         run: |
           pip install -r requirements.txt
-          pip install ruff pytest
+          pip install ruff==0.17.8 pytest==9.2.0
           ruff check .
           pytest -q
 

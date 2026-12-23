@@ -50,10 +50,17 @@ class MusicCog(commands.Cog):
         self.history: dict[int, deque[dict]] = {}
         self.skip_history_once: set[int] = set()
         self.skip_track_loop_once: set[int] = set()
+        self.skip_queue_loop_once: set[int] = set()
+        self.audio_locks: dict[int, asyncio.Lock] = {}
         self.volumes: dict[int, float] = {}
         self.loop_modes: dict[int, LoopMode] = {}
         self.autoplay_enabled: dict[int, bool] = {}
         self.seen_video_ids: dict[int, set[str]] = {}
+
+    def _ensure_audio_lock(self, guild_id: int) -> asyncio.Lock:
+        if guild_id not in self.audio_locks:
+            self.audio_locks[guild_id] = asyncio.Lock()
+        return self.audio_locks[guild_id]
 
     def _ensure_queue(self, guild_id: int) -> GuildQueue:
         if guild_id not in self.queues:
@@ -169,6 +176,7 @@ class MusicCog(commands.Cog):
         self.history.pop(guild_id, None)
         self.skip_history_once.discard(guild_id)
         self.skip_track_loop_once.discard(guild_id)
+        self.skip_queue_loop_once.discard(guild_id)
         self.seen_video_ids.pop(guild_id, None)
 
         inactivity_task = self.inactivity_tasks.pop(guild_id, None)
@@ -252,8 +260,8 @@ class MusicCog(commands.Cog):
                         channel_to_use,
                         "I've been alone for 5 minutes... I guess nobody wants to listen to me anymore. I'm leaving now, baka!",
                     )
-                    await current_vc.disconnect()
                     await self.cleanup_guild_playback(guild_id)
+                    await current_vc.disconnect()
             except asyncio.CancelledError:
                 pass
             except Exception:
@@ -282,8 +290,11 @@ class MusicCog(commands.Cog):
             pcm_source,
             volume=self.volumes.get(vc.guild.id, DEFAULT_VOLUME),
         )
-        vc.play(source, after=_after)
-        await done.wait()
+        async with self._ensure_audio_lock(vc.guild.id):
+            if not vc.is_connected():
+                return
+            vc.play(source, after=_after)
+            await done.wait()
         if playback_error:
             logging.warning("FFmpeg error while playing clip %s: %s", clip_path, playback_error)
 
@@ -403,20 +414,6 @@ class MusicCog(commands.Cog):
                             volume=self.volumes.get(guild.id, DEFAULT_VOLUME),
                         )
 
-                        await self._delete_now_playing_msg(guild.id)
-                        self.current_track[guild.id] = item
-                        self.track_started_at[guild.id] = time.monotonic()
-                        self.track_paused_at.pop(guild.id, None)
-                        self.track_paused_total[guild.id] = 0.0
-                        await self._update_presence()
-
-                        active_channel = self.text_channels.get(guild.id) or text_channel
-                        np_embed = self.build_np_embed(guild.id, include_elapsed=False)
-                        np_view = NowPlayingView(self, guild.id)
-                        np_msg = await self._safe_send(active_channel, embed=np_embed, view=np_view)
-                        if np_msg is not None:
-                            self.now_playing_msgs[guild.id] = np_msg
-
                         loop = asyncio.get_running_loop()
                         done = asyncio.Event()
                         playback_error: Exception | None = None
@@ -426,9 +423,29 @@ class MusicCog(commands.Cog):
                             playback_error = err
                             loop.call_soon_threadsafe(done.set)
 
-                        vc.play(source, after=_on_track_end)
-                        prefetch_task = asyncio.create_task(_prefetch_next())
-                        await done.wait()
+                        active_channel = self.text_channels.get(guild.id) or text_channel
+                        async with self._ensure_audio_lock(guild.id):
+                            vc = guild.voice_client
+                            if vc is None or not vc.is_connected():
+                                logging.warning("Voice client disconnected before playback in guild %s", guild.id)
+                                continue
+
+                            await self._delete_now_playing_msg(guild.id)
+                            self.current_track[guild.id] = item
+                            self.track_started_at[guild.id] = time.monotonic()
+                            self.track_paused_at.pop(guild.id, None)
+                            self.track_paused_total[guild.id] = 0.0
+                            await self._update_presence()
+
+                            np_embed = self.build_np_embed(guild.id, include_elapsed=False)
+                            np_view = NowPlayingView(self, guild.id)
+                            np_msg = await self._safe_send(active_channel, embed=np_embed, view=np_view)
+                            if np_msg is not None:
+                                self.now_playing_msgs[guild.id] = np_msg
+
+                            vc.play(source, after=_on_track_end)
+                            prefetch_task = asyncio.create_task(_prefetch_next())
+                            await done.wait()
 
                         if playback_error:
                             logging.warning("FFmpeg playback error in guild %s: %s", guild.id, playback_error)
@@ -453,10 +470,12 @@ class MusicCog(commands.Cog):
 
                         skipped_loop = guild.id in self.skip_track_loop_once
                         self.skip_track_loop_once.discard(guild.id)
+                        skipped_queue_loop = guild.id in self.skip_queue_loop_once
+                        self.skip_queue_loop_once.discard(guild.id)
                         loop_mode = self.loop_modes.get(guild.id, LoopMode.OFF)
                         if loop_mode == LoopMode.TRACK and not skipped_loop:
                             q.appendleft(clean_track(item))
-                        elif loop_mode == LoopMode.QUEUE:
+                        elif loop_mode == LoopMode.QUEUE and not skipped_queue_loop:
                             q.append(clean_track(item))
 
                         if not q and self.autoplay_enabled.get(guild.id, False) and item.get("id"):
@@ -686,6 +705,7 @@ class MusicCog(commands.Cog):
             current = self.current_track.get(guild_id)
             if current:
                 q.appendleft(clean_track(current))
+                self.skip_queue_loop_once.add(guild_id)
             q.appendleft(prev_track)
             self.skip_history_once.add(guild_id)
             self.skip_track_loop_once.add(guild_id)
@@ -700,8 +720,8 @@ class MusicCog(commands.Cog):
         vc = await self._require_guild_vc(interaction)
         if vc is None:
             return
-        await vc.disconnect()
         await self.cleanup_guild_playback(interaction.guild.id)
+        await vc.disconnect()
         await interaction.response.send_message(
             f"Disconnected from the voice channel, {interaction.user.name} Onii Sama."
         )
@@ -735,7 +755,9 @@ class MusicCog(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ):
-        if member == self.bot.user and after.channel is None:
+        vc = member.guild.voice_client
+        expecting_disconnect = getattr(getattr(vc, "_connection", None), "_expecting_disconnect", False) is True
+        if member == self.bot.user and after.channel is None and not expecting_disconnect:
             await self.cleanup_guild_playback(member.guild.id)
             return
 
@@ -907,6 +929,7 @@ class MusicCog(commands.Cog):
             current = self.current_track.get(guild_id)
             if current:
                 q.appendleft(clean_track(current))
+                self.skip_queue_loop_once.add(guild_id)
             q.appendleft(prev_track)
             self.skip_history_once.add(guild_id)
             self.skip_track_loop_once.add(guild_id)
@@ -938,6 +961,7 @@ class MusicCog(commands.Cog):
             q.appendleft(clean_track(current))
             self.skip_history_once.add(guild_id)
             self.skip_track_loop_once.add(guild_id)
+            self.skip_queue_loop_once.add(guild_id)
             self.auto_paused.pop(guild_id, None)
             voice_client.stop()
             title = current.get("title", "Unknown")
@@ -1046,8 +1070,8 @@ class MusicCog(commands.Cog):
     async def leave(self, interaction: discord.Interaction):
         voice_client = interaction.guild.voice_client
         if voice_client is not None:
-            await voice_client.disconnect()
             await self.cleanup_guild_playback(interaction.guild.id)
+            await voice_client.disconnect()
             if interaction.user.name == "mossv":
                 await interaction.response.send_message("I have retreated from the discussion chambers, My Creator")
             else:
