@@ -5,8 +5,16 @@ Before starting the bot, create a `.env` file in the project root containing you
 DISCORD_TOKEN=your_bot_token_here
 ```
 
-When you're ready, start your application by running:
-`docker compose up --build`.
+**Production / Raspberry Pi (pull pre-built image + Watchtower auto-updates):**
+```bash
+docker compose pull
+docker compose up -d
+```
+
+**Development / local build (skip Watchtower so your local image isn't overwritten):**
+```bash
+docker compose up --build server
+```
 
 ### Deploying your application to the cloud
 
