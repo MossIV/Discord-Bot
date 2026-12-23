@@ -100,10 +100,12 @@ jobs:
           python-version: '3.14'
           cache: 'pip'
 
-      - name: Install dependencies and syntax-check
+      - name: Install dependencies, lint, and test
         run: |
           pip install -r requirements.txt
-          python -m py_compile pythonBot.py
+          pip install ruff pytest
+          ruff check .
+          pytest -q
 
   build:
     needs: [check-yt-dlp, lint-test]
