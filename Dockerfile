@@ -46,6 +46,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 USER appuser
 
+RUN mkdir -p /home/appuser/.local/share/discord-bot
+
 COPY . .
 
 EXPOSE 8000
